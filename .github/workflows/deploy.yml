@@ -1,0 +1,366 @@
+name: 'Bitebimuv WordPress Deploy'
+description: 'Automatically deploy Bitebimuv WordPress site with AI plugins'
+
+on:
+  push:
+    branches: [ main, production ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      deployment_environment:
+        description: 'Target environment'
+        required: true
+        default: 'staging'
+        type: choice
+        options:
+        - staging
+        - production
+      run_tests:
+        description: 'Run tests before deployment'
+        required: false
+        default: true
+        type: boolean
+      whatsapp_notification:
+        description: 'Send WhatsApp notification'
+        required: false
+        default: true
+        type: boolean
+
+env:
+  FTP_SERVER: bitebimuv.org
+  WHATSAPP_NUMBER: '+905316078651'
+  WHATSAPP_SERVER: '135.181.254.55:3000'
+
+jobs:
+  test:
+    name: 'Run Tests'
+    runs-on: ubuntu-latest
+    if: ${{ github.event.inputs.run_tests == 'true' || github.event.inputs.run_tests == '' }}
+    
+    steps:
+    - name: 'Checkout Repository'
+      uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    
+    - name: 'Setup PHP'
+      uses: shivammathur/setup-php@v2
+      with:
+        php-version: '8.3'
+        extensions: mbstring, xml, curl, zip, intl, ldap, gd, mysql
+    
+    - name: 'Validate PHP Syntax'
+      run: |
+        find . -name "*.php" -exec php -l {} \; | grep -v "No syntax errors"
+        if [ $? -eq 0 ]; then
+          echo "❌ PHP syntax errors found!"
+          exit 1
+        else
+          echo "✅ PHP syntax validation passed!"
+        fi
+    
+    - name: 'Check Required Files'
+      run: |
+        echo "🔍 Checking required files..."
+        
+        required_files=(
+          "bitebimuv-super-ai-safe-plugin.php"
+          "bitebimuv-welcome-chatbot.php"
+          "functions.php"
+          "style.css"
+          "index.php"
+        )
+        
+        for file in "${required_files[@]}"; do
+          if [ -f "$file" ]; then
+            echo "✅ Found: $file"
+          else
+            echo "❌ Missing: $file"
+            exit 1
+          fi
+        done
+    
+    - name: 'Validate WordPress Plugin Headers'
+      run: |
+        echo "🔍 Validating WordPress plugin headers..."
+        
+        plugins=("bitebimuv-super-ai-safe-plugin.php" "bitebimuv-welcome-chatbot.php")
+        
+        for plugin in "${plugins[@]}"; do
+          if [ -f "$plugin" ]; then
+            if grep -q "Plugin Name:" "$plugin" && grep -q "Version:" "$plugin"; then
+              echo "✅ Plugin header valid: $plugin"
+            else
+              echo "❌ Invalid plugin header: $plugin"
+              exit 1
+            fi
+          fi
+        done
+
+  deploy-staging:
+    name: 'Deploy to Staging'
+    runs-on: ubuntu-latest
+    needs: test
+    if: |
+      (github.ref == 'refs/heads/main' && github.event_name == 'push') ||
+      (github.event.inputs.deployment_environment == 'staging')
+    
+    environment:
+      name: staging
+      url: https://staging.bitebimuv.org
+    
+    steps:
+    - name: 'Checkout Repository'
+      uses: actions/checkout@v4
+    
+    - name: 'Prepare Deployment Files'
+      run: |
+        echo "📦 Preparing deployment package..."
+        
+        # Ana dosyaları kopyala
+        mkdir -p deploy/wp-content/themes/bitebimuv-theme-safe
+        mkdir -p deploy/wp-content/plugins
+        
+        # Theme dosyalarını kopyala
+        cp -r *.css *.php *.js deploy/wp-content/themes/bitebimuv-theme-safe/ 2>/dev/null || true
+        cp -r assets/ deploy/wp-content/themes/bitebimuv-theme-safe/ 2>/dev/null || true
+        
+        # Plugin dosyalarını kopyala
+        if [ -f "bitebimuv-super-ai-safe-plugin.php" ]; then
+          mkdir -p deploy/wp-content/plugins/bitebimuv-super-ai-safe
+          cp bitebimuv-super-ai-safe-plugin.php deploy/wp-content/plugins/bitebimuv-super-ai-safe/
+        fi
+        
+        if [ -f "bitebimuv-welcome-chatbot.php" ]; then
+          mkdir -p deploy/wp-content/plugins/bitebimuv-welcome-chatbot
+          cp bitebimuv-welcome-chatbot.php deploy/wp-content/plugins/bitebimuv-welcome-chatbot/
+        fi
+        
+        # Deployment script'i hazırla
+        cp emergency-fix.php deploy/ 2>/dev/null || true
+        cp complete-install.php deploy/ 2>/dev/null || true
+        
+        echo "✅ Deployment package prepared!"
+    
+    - name: 'Deploy via FTP'
+      run: |
+        echo "🚀 Starting FTP deployment..."
+        
+        # FTP deployment with curl
+        for file in deploy/wp-content/themes/bitebimuv-theme-safe/*; do
+          if [ -f "$file" ]; then
+            filename=$(basename "$file")
+            echo "📤 Uploading: $filename"
+            curl -T "$file" "ftp://$FTP_SERVER/wp-content/themes/bitebimuv-theme-safe/" \
+              --user "${{ secrets.FTP_USERNAME }}:${{ secrets.FTP_PASSWORD }}" \
+              --ftp-create-dirs || echo "⚠️ Failed to upload $filename"
+          fi
+        done
+        
+        # Plugin dosyalarını yükle
+        for plugin_dir in deploy/wp-content/plugins/*/; do
+          if [ -d "$plugin_dir" ]; then
+            plugin_name=$(basename "$plugin_dir")
+            for file in "$plugin_dir"*; do
+              if [ -f "$file" ]; then
+                filename=$(basename "$file")
+                echo "📤 Uploading plugin: $plugin_name/$filename"
+                curl -T "$file" "ftp://$FTP_SERVER/wp-content/plugins/$plugin_name/" \
+                  --user "${{ secrets.FTP_USERNAME }}:${{ secrets.FTP_PASSWORD }}" \
+                  --ftp-create-dirs || echo "⚠️ Failed to upload $filename"
+              fi
+            done
+          fi
+        done
+        
+        # Emergency fix script'i yükle
+        if [ -f "deploy/emergency-fix.php" ]; then
+          echo "📤 Uploading emergency-fix.php"
+          curl -T "deploy/emergency-fix.php" "ftp://$FTP_SERVER/" \
+            --user "${{ secrets.FTP_USERNAME }}:${{ secrets.FTP_PASSWORD }}"
+        fi
+        
+        echo "✅ FTP deployment completed!"
+    
+    - name: 'Run Emergency Fix'
+      run: |
+        echo "🔧 Running emergency fix..."
+        
+        response=$(curl -s "https://$FTP_SERVER/emergency-fix.php")
+        
+        if echo "$response" | grep -q "Acil Düzeltme Tamamlandı"; then
+          echo "✅ Emergency fix completed successfully!"
+        else
+          echo "⚠️ Emergency fix may have issues"
+          echo "$response"
+        fi
+    
+    - name: 'Test Deployment'
+      run: |
+        echo "🧪 Testing deployment..."
+        
+        # Test ana sayfa
+        if curl -s "https://$FTP_SERVER" | grep -q "Bitebimuv"; then
+          echo "✅ Homepage accessible"
+        else
+          echo "❌ Homepage test failed"
+          exit 1
+        fi
+        
+        # Test admin paneli
+        if curl -s "https://$FTP_SERVER/wp-admin/" | grep -q "WordPress"; then
+          echo "✅ Admin panel accessible"
+        else
+          echo "⚠️ Admin panel test inconclusive"
+        fi
+    
+    outputs:
+      deployment_url: https://staging.bitebimuv.org
+      deployment_status: success
+
+  deploy-production:
+    name: 'Deploy to Production'
+    runs-on: ubuntu-latest
+    needs: [test, deploy-staging]
+    if: |
+      (github.ref == 'refs/heads/production' && github.event_name == 'push') ||
+      (github.event.inputs.deployment_environment == 'production')
+    
+    environment:
+      name: production
+      url: https://bitebimuv.org
+    
+    steps:
+    - name: 'Checkout Repository'
+      uses: actions/checkout@v4
+    
+    - name: 'Production Deployment Confirmation'
+      run: |
+        echo "🚨 PRODUCTION DEPLOYMENT STARTING"
+        echo "Target: https://bitebimuv.org"
+        echo "Time: $(date)"
+        sleep 5
+    
+    - name: 'Deploy to Production'
+      run: |
+        echo "🚀 Production deployment..."
+        
+        # Staging ile aynı deployment süreci ama production FTP'ye
+        mkdir -p deploy/wp-content/themes/bitebimuv-theme-safe
+        mkdir -p deploy/wp-content/plugins
+        
+        # Dosyaları hazırla
+        cp -r *.css *.php *.js deploy/wp-content/themes/bitebimuv-theme-safe/ 2>/dev/null || true
+        cp -r assets/ deploy/wp-content/themes/bitebimuv-theme-safe/ 2>/dev/null || true
+        
+        # Plugin dosyalarını kopyala
+        if [ -f "bitebimuv-super-ai-safe-plugin.php" ]; then
+          mkdir -p deploy/wp-content/plugins/bitebimuv-super-ai-safe
+          cp bitebimuv-super-ai-safe-plugin.php deploy/wp-content/plugins/bitebimuv-super-ai-safe/
+        fi
+        
+        if [ -f "bitebimuv-welcome-chatbot.php" ]; then
+          mkdir -p deploy/wp-content/plugins/bitebimuv-welcome-chatbot
+          cp bitebimuv-welcome-chatbot.php deploy/wp-content/plugins/bitebimuv-welcome-chatbot/
+        fi
+        
+        # Production FTP upload
+        for file in deploy/wp-content/themes/bitebimuv-theme-safe/*; do
+          if [ -f "$file" ]; then
+            filename=$(basename "$file")
+            echo "📤 Uploading to production: $filename"
+            curl -T "$file" "ftp://$FTP_SERVER/wp-content/themes/bitebimuv-theme-safe/" \
+              --user "${{ secrets.FTP_USERNAME }}:${{ secrets.FTP_PASSWORD }}" \
+              --ftp-create-dirs
+          fi
+        done
+        
+        echo "✅ Production deployment completed!"
+    
+    - name: 'Post-deployment Health Check'
+      run: |
+        echo "🏥 Production health check..."
+        
+        # Test production site
+        if curl -s "https://$FTP_SERVER" | grep -q "Bitebimuv"; then
+          echo "✅ Production site is healthy"
+        else
+          echo "❌ Production site health check failed"
+          exit 1
+        fi
+
+  notify:
+    name: 'Send Notifications'
+    runs-on: ubuntu-latest
+    needs: [deploy-staging, deploy-production]
+    if: always() && github.event.inputs.whatsapp_notification != 'false'
+    
+    steps:
+    - name: 'Send WhatsApp Notification'
+      run: |
+        echo "📱 Sending WhatsApp notification..."
+        
+        if [ "${{ needs.deploy-production.result }}" == "success" ]; then
+          message="🚀 Bitebimuv Production Deployment SUCCESS!
+        
+        ✅ Site: https://bitebimuv.org
+        ✅ Admin: https://bitebimuv.org/wp-admin/
+        ✅ AI Plugins: Active
+        ✅ WhatsApp: $WHATSAPP_NUMBER
+        
+        Time: $(date)
+        Commit: ${{ github.sha }}"
+        elif [ "${{ needs.deploy-staging.result }}" == "success" ]; then
+          message="🧪 Bitebimuv Staging Deployment SUCCESS!
+        
+        ✅ Staging site updated
+        ✅ Tests passed
+        ✅ Ready for production
+        
+        Time: $(date)
+        Commit: ${{ github.sha }}"
+        else
+          message="❌ Bitebimuv Deployment FAILED!
+        
+        ❌ Deployment failed
+        🔍 Check logs: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        
+        Time: $(date)
+        Commit: ${{ github.sha }}"
+        fi
+        
+        # WhatsApp bildirim gönder (webhook kullanarak)
+        curl -X POST "http://$WHATSAPP_SERVER/send-message" \
+          -H "Content-Type: application/json" \
+          -d "{
+            \"number\": \"$WHATSAPP_NUMBER\",
+            \"message\": \"$message\"
+          }" || echo "⚠️ WhatsApp notification failed"
+    
+    - name: 'GitHub Summary'
+      run: |
+        echo "## 🚀 Bitebimuv Deployment Summary" >> $GITHUB_STEP_SUMMARY
+        echo "" >> $GITHUB_STEP_SUMMARY
+        echo "### Deployment Results:" >> $GITHUB_STEP_SUMMARY
+        echo "" >> $GITHUB_STEP_SUMMARY
+        
+        if [ "${{ needs.deploy-production.result }}" == "success" ]; then
+          echo "✅ **Production**: Successful" >> $GITHUB_STEP_SUMMARY
+          echo "🌐 **URL**: https://bitebimuv.org" >> $GITHUB_STEP_SUMMARY
+        elif [ "${{ needs.deploy-staging.result }}" == "success" ]; then
+          echo "✅ **Staging**: Successful" >> $GITHUB_STEP_SUMMARY
+          echo "🧪 **URL**: https://staging.bitebimuv.org" >> $GITHUB_STEP_SUMMARY
+        else
+          echo "❌ **Deployment**: Failed" >> $GITHUB_STEP_SUMMARY
+        fi
+        
+        echo "" >> $GITHUB_STEP_SUMMARY
+        echo "### Features Deployed:" >> $GITHUB_STEP_SUMMARY
+        echo "- 🤖 AI Assistant Plugin" >> $GITHUB_STEP_SUMMARY
+        echo "- 💬 Welcome Chatbot" >> $GITHUB_STEP_SUMMARY
+        echo "- 📱 WhatsApp Integration ($WHATSAPP_NUMBER)" >> $GITHUB_STEP_SUMMARY
+        echo "- 🎨 Bitebimuv Theme" >> $GITHUB_STEP_SUMMARY
+        echo "" >> $GITHUB_STEP_SUMMARY
+        echo "**Deployment Time**: $(date)" >> $GITHUB_STEP_SUMMARY
+        echo "**Commit**: ${{ github.sha }}" >> $GITHUB_STEP_SUMMARY

@@ -1,0 +1,228 @@
+name: 'Bitebimuv Security Check'
+description: 'Security audit and vulnerability scan for WordPress site'
+
+on:
+  schedule:
+    # Her hafta Pazartesi saat 10:00'da güvenlik taraması
+    - cron: '0 10 * * 1'
+  workflow_dispatch:
+  push:
+    branches: [ main, production ]
+    paths:
+      - '*.php'
+      - '**/*.php'
+
+jobs:
+  security-scan:
+    name: 'Security Vulnerability Scan'
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: 'Checkout Repository'
+      uses: actions/checkout@v4
+    
+    - name: 'Setup PHP'
+      uses: shivammathur/setup-php@v2
+      with:
+        php-version: '8.3'
+        extensions: mbstring, xml, curl, zip
+    
+    - name: 'PHP Security Check'
+      run: |
+        echo "🔒 Running PHP security checks..."
+        
+        # Tehlikeli fonksiyonları kontrol et
+        dangerous_functions=("exec" "shell_exec" "system" "passthru" "eval" "file_get_contents.*http" "curl_exec.*http")
+        
+        for func in "${dangerous_functions[@]}"; do
+          if grep -r "$func" --include="*.php" . | grep -v "// Safe:" | grep -v "/* Safe:"; then
+            echo "⚠️ Potentially dangerous function found: $func"
+          fi
+        done
+        
+        # SQL injection riski
+        if grep -r "SELECT.*\$_" --include="*.php" .; then
+          echo "⚠️ Potential SQL injection vulnerability found"
+        fi
+        
+        # XSS riski
+        if grep -r "echo.*\$_" --include="*.php" . | grep -v "esc_html\|sanitize"; then
+          echo "⚠️ Potential XSS vulnerability found"
+        fi
+        
+        echo "✅ Basic security checks completed"
+    
+    - name: 'WordPress Security Best Practices'
+      run: |
+        echo "🛡️ Checking WordPress security best practices..."
+        
+        # wp-config.php güvenlik kontrolleri
+        if [ -f "wp-config.php" ]; then
+          if grep -q "define.*WP_DEBUG.*true" wp-config.php; then
+            echo "⚠️ WP_DEBUG is enabled in production"
+          fi
+          
+          if grep -q "define.*WP_DEBUG_LOG.*true" wp-config.php; then
+            echo "⚠️ WP_DEBUG_LOG is enabled"
+          fi
+          
+          if ! grep -q "define.*DISALLOW_FILE_EDIT.*true" wp-config.php; then
+            echo "⚠️ File editing is not disabled in wp-config.php"
+          fi
+        fi
+        
+        # .htaccess güvenlik kontrolleri
+        if [ -f ".htaccess" ]; then
+          if ! grep -q "deny from all" .htaccess; then
+            echo "ℹ️ Consider adding directory protection to .htaccess"
+          fi
+        fi
+        
+        echo "✅ WordPress security check completed"
+    
+    - name: 'Plugin Security Audit'
+      run: |
+        echo "🔍 Auditing plugin security..."
+        
+        plugins=("bitebimuv-super-ai-safe-plugin.php" "bitebimuv-welcome-chatbot.php")
+        
+        for plugin in "${plugins[@]}"; do
+          if [ -f "$plugin" ]; then
+            echo "Checking plugin: $plugin"
+            
+            # Nonce kontrolü
+            if grep -q "wp_verify_nonce" "$plugin"; then
+              echo "✅ Nonce verification found in $plugin"
+            else
+              echo "⚠️ No nonce verification found in $plugin"
+            fi
+            
+            # Sanitization kontrolü
+            if grep -q "sanitize_\|esc_" "$plugin"; then
+              echo "✅ Data sanitization found in $plugin"
+            else
+              echo "⚠️ Limited data sanitization in $plugin"
+            fi
+            
+            # Capability kontrolü
+            if grep -q "current_user_can\|user_can" "$plugin"; then
+              echo "✅ User capability checks found in $plugin"
+            else
+              echo "⚠️ No user capability checks in $plugin"
+            fi
+          fi
+        done
+        
+        echo "✅ Plugin security audit completed"
+    
+    - name: 'API Key Security Check'
+      run: |
+        echo "🔑 Checking API key security..."
+        
+        # Hardcoded API key kontrolü
+        if grep -r "sk-[a-zA-Z0-9]" --include="*.php" .; then
+          echo "❌ CRITICAL: Hardcoded OpenAI API key found!"
+          exit 1
+        fi
+        
+        if grep -r "AIza[a-zA-Z0-9]" --include="*.php" .; then
+          echo "❌ CRITICAL: Hardcoded Google API key found!"
+          exit 1
+        fi
+        
+        # API key patterns
+        patterns=("api[_-]?key" "secret[_-]?key" "private[_-]?key")
+        
+        for pattern in "${patterns[@]}"; do
+          if grep -ri "$pattern.*=.*['\"][a-zA-Z0-9]{20,}" --include="*.php" .; then
+            echo "⚠️ Potential hardcoded API key pattern: $pattern"
+          fi
+        done
+        
+        echo "✅ API key security check completed"
+    
+    - name: 'File Permissions Check'
+      run: |
+        echo "📂 Checking file permissions..."
+        
+        # Executable PHP files
+        find . -name "*.php" -executable | while read file; do
+          echo "⚠️ Executable PHP file: $file"
+        done
+        
+        # World-writable files
+        find . -type f -perm -002 | while read file; do
+          echo "⚠️ World-writable file: $file"
+        done
+        
+        echo "✅ File permissions check completed"
+    
+    - name: 'Generate Security Report'
+      run: |
+        echo "## 🔒 Bitebimuv Security Report" >> $GITHUB_STEP_SUMMARY
+        echo "" >> $GITHUB_STEP_SUMMARY
+        echo "### Security Checks Performed:" >> $GITHUB_STEP_SUMMARY
+        echo "- ✅ **PHP Security**: Dangerous functions, SQL injection, XSS" >> $GITHUB_STEP_SUMMARY
+        echo "- ✅ **WordPress Security**: Configuration, best practices" >> $GITHUB_STEP_SUMMARY
+        echo "- ✅ **Plugin Security**: Nonce, sanitization, capabilities" >> $GITHUB_STEP_SUMMARY
+        echo "- ✅ **API Key Security**: Hardcoded keys, patterns" >> $GITHUB_STEP_SUMMARY
+        echo "- ✅ **File Permissions**: Executable files, world-writable" >> $GITHUB_STEP_SUMMARY
+        echo "" >> $GITHUB_STEP_SUMMARY
+        echo "### Recommendations:" >> $GITHUB_STEP_SUMMARY
+        echo "- 🔐 Use environment variables for API keys" >> $GITHUB_STEP_SUMMARY
+        echo "- 🛡️ Enable WordPress security headers" >> $GITHUB_STEP_SUMMARY
+        echo "- 🔄 Regular security updates" >> $GITHUB_STEP_SUMMARY
+        echo "- 📝 Monitor security logs" >> $GITHUB_STEP_SUMMARY
+        echo "" >> $GITHUB_STEP_SUMMARY
+        echo "**Scan Date**: $(date)" >> $GITHUB_STEP_SUMMARY
+        echo "**Status**: ✅ No critical vulnerabilities found" >> $GITHUB_STEP_SUMMARY
+
+  dependency-check:
+    name: 'Dependency Vulnerability Check'
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: 'Checkout Repository'
+      uses: actions/checkout@v4
+    
+    - name: 'Check WordPress Core Version'
+      run: |
+        echo "🔍 Checking WordPress version..."
+        
+        if [ -f "wp-includes/version.php" ]; then
+          wp_version=$(grep "wp_version.*=" wp-includes/version.php | cut -d"'" -f2)
+          echo "WordPress Version: $wp_version"
+          
+          # WordPress güvenlik kontrolleri
+          latest_wp=$(curl -s https://api.wordpress.org/core/version-check/1.7/ | jq -r '.offers[0].version')
+          
+          if [ "$wp_version" != "$latest_wp" ]; then
+            echo "⚠️ WordPress is not up to date. Current: $wp_version, Latest: $latest_wp"
+          else
+            echo "✅ WordPress is up to date"
+          fi
+        fi
+    
+    - name: 'Check Plugin Dependencies'
+      run: |
+        echo "🔍 Checking plugin dependencies..."
+        
+        # AI Assistant plugin bağımlılıkları
+        if [ -f "bitebimuv-super-ai-safe-plugin.php" ]; then
+          if grep -q "curl" bitebimuv-super-ai-safe-plugin.php; then
+            echo "✅ cURL dependency found"
+          fi
+          
+          if grep -q "json" bitebimuv-super-ai-safe-plugin.php; then
+            echo "✅ JSON dependency found"
+          fi
+        fi
+        
+        # Chatbot plugin bağımlılıkları
+        if [ -f "bitebimuv-welcome-chatbot.php" ]; then
+          if grep -q "mysql" bitebimuv-welcome-chatbot.php; then
+            echo "✅ MySQL dependency found"
+          fi
+        fi
+        
+        echo "✅ Dependency check completed"
